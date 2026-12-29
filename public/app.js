@@ -33,14 +33,37 @@ let invited = '';
 { const c = /^#([A-Z0-9]{3})([A-Z0-9]{3})$/i.exec(location.hash); if (c) { sessionStorage.setItem('invited', `${c[1]}-${c[2]}`.toUpperCase()); history.replaceState(null, '', '/'); } addEventListener('hashchange', () => location.reload()); invited = sessionStorage.getItem('invited') ?? ''; }
 let S, Q, relations, reports, phone = '', testCode = '', list = [], at, half = 0, draft = {}, shownAt = 0, lifted = 0, todo = false, inside = '', clock, tick, tab = 'home', fresh = false;
 
-async function api(path, data) {
+async function api(path, data, keepalive = false) {
   let res;
-  try { res = await fetch(`/api/${path}`, data ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) } : {}); }
+  try { res = await fetch(`/api/${path}`, data ? { method: 'POST', keepalive, headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) } : {}); }
   catch { throw new Error('No connection. Please check your internet and try again.'); }
   const out = await res.json();
+  if (res.status === 401) unsent = {}; // never kept for whoever signs in next
   if (!res.ok) throw Object.assign(new Error(out.error), { status: res.status });
   return out;
 }
+// Answers wait here while someone goes through the questions, so no screen waits for the server.
+// They are sent together at the end, on leaving the questions, and when the page is hidden or closed.
+let unsent = {}, sending = Promise.resolve();
+function keep(id, answer) {
+  unsent[id] = answer; const a = { ...S.answers, [id]: answer }, out = {};
+  // The same rule as cleanAnswers on the server: an answer that no longer applies goes.
+  for (const q of RAW) { const x = a[q.id], need = x && asks(q, out, S.gender); if (need && !(need.own && x[0] < 0) && !(q.fact && need.seek && !(x[2] > 0))) out[q.id] = x; }
+  S = { ...S, answers: out };
+}
+function sendAnswers() {
+  const job = sending.then(async () => {
+    const answers = { ...unsent }; if (!Object.keys(answers).length) return;
+    const n = await api('answers', { answers }, true); // true: it still arrives if the page closes now
+    // What was answered while this was on its way stays for the next time.
+    unsent = Object.fromEntries(Object.entries(unsent).filter(([id, a]) => answers[id] !== a));
+    const later = Object.entries(unsent); S = n; for (const [id, a] of later) keep(id, a);
+  });
+  sending = job.catch(() => {});
+  return job;
+}
+const closing = () => { if (Object.keys(unsent).length) sendAnswers().catch(() => {}); };
+document.addEventListener('visibilitychange', () => { if (document.hidden) closing(); }); addEventListener('pagehide', closing);
 function say(t) { const el = document.getElementById('say'); el.textContent = L(t); clearTimeout(say.t); say.t = setTimeout(() => { el.textContent = ''; }, 4000); }
 // Draws one screen. view picks the tab or 'question'; move is how it arrives: on, back, tab, or nothing.
 function show(html, { view = 'signin', size = '', move = 'on', where = '', right = '' } = {}) {
@@ -74,7 +97,7 @@ window.phoneBack = () => {
   return false;
 };
 async function must(m) { const r = await window.phone(m); if (r.error) throw new Error(r.error); return r; }
-async function signOut() { await dropDevice(); S = await api('logout', {}); tab = 'home'; fresh = false; start(); }
+async function signOut() { await sendAnswers(); await dropDevice(); S = await api('logout', {}); tab = 'home'; fresh = false; start(); }
 const pick = (name) => { tab = name; portal('tab'); };
 for (const b of tabs) b.addEventListener('click', () => pick(b.dataset.tab));
 // The iPhone app has Apple's own tab bar in place of this one (WebController.swift). The page tells it what to show, and it calls phoneTab.
@@ -212,7 +235,7 @@ function profile(another = false) {
   }));
   on('form', async (f) => { S = await api('profile', { ...f, adult: f.adult === 'on', another }); tab = 'home'; fresh = false; start(); }, 'submit');
 }
-async function switchTo(id) { S = await api('profile/switch', { id }); tab = 'home'; inside = ''; fresh = false; start(); }
+async function switchTo(id) { await sendAnswers(); S = await api('profile/switch', { id }); tab = 'home'; inside = ''; fresh = false; start(); }
 const isMarried = () => S.gender === 'boy' && S.answers.married?.[0] === RAW.find((q) => q.id === 'married').boysOnly;
 const core = () => Q.filter((q) => q.core), done = (l) => l.filter((q) => S.answers[q.id]).length;
 const open = (l) => l.filter((q) => asks(q, S.answers, S.gender)); // the questions that apply right now
@@ -220,15 +243,15 @@ const open = (l) => l.filter((q) => asks(q, S.answers, S.gender)); // the questi
 function ask(questions, only = false) { list = questions; todo = only; draft = {}; const l = open(list); go(l.find((q) => !S.answers[q.id]) ?? l[0]); }
 function go(q, move, part = 0) { at = q.id; half = part; question(move); }
 // Back to where the questions were opened from: a category's list, or the page.
-function leaveQuestions() { if (inside && S.complete) area(inside, 'back'); else { inside = ''; start(); } }
+async function leaveQuestions() { await sendAnswers(); if (inside && S.complete) area(inside, 'back'); else { inside = ''; start(); } }
 // Everything still open, in every category, one after another.
 const left = () => open(Q).filter((q) => !S.answers[q.id]);
 // Moves on by place in the full list, because an answer can add or remove what follows.
-function next() {
+async function next() {
   const from = list.findIndex((q) => q.id === at), q = open(list.slice(from + 1)).find((x) => !todo || !S.answers[x.id]);
   // In the first round, a changed answer can also leave an earlier question open.
   const missed = q ? null : open(list).find((x) => x.core && !S.answers[x.id]);
-  if (q ?? missed) go(q ?? missed); else { leaveQuestions(); say('Answers saved'); }
+  if (q ?? missed) go(q ?? missed); else { await leaveQuestions(); say('Answers saved'); }
 }
 // One small step per screen. A fact has two: my own answer, then what I accept in the other person.
 // A tap answers and moves on by itself; the keyboard and screen readers use the Next button.
@@ -258,7 +281,7 @@ function question(move = 'on') {
     if (two && !accepting) { draft[q.id] = +f.o; return go(q, 'on', 1); }
     if (q.multi && !many) throw new Error('Please choose at least one, or skip.');
     if (accepting && !accept) throw new Error('Please choose at least one answer you would accept.');
-    S = await api('answers', { answers: { [q.id]: q.fact ? [own ? two ? mine : +f.o : -1, +(f.i ?? 0), accept] : [q.multi ? many : +f.o, +f.i] } }); delete draft[q.id]; next();
+    keep(q.id, q.fact ? [own ? two ? mine : +f.o : -1, +(f.i ?? 0), accept] : [q.multi ? many : +f.o, +f.i]); delete draft[q.id]; await next();
   }, 'submit');
   // Only a finger or mouse moves on by itself. Arrow keys also "click" a radio, and a second tap can arrive from the last screen.
   form.addEventListener('pointerup', () => { lifted = performance.now(); });
@@ -268,7 +291,7 @@ function question(move = 'on') {
   on('#skip', next);
   // Going back to a question with two steps opens its second one.
   const before = live[here - 1], back = before && asks(before, S.answers, S.gender);
-  const leave = () => { if (two && accepting) return go(q, 'back', 0); if (before) return go(before, 'back', back.own && back.seek && S.answers[before.id] ? 1 : 0); leaveQuestions(); };
+  const leave = () => { if (two && accepting) return go(q, 'back', 0); if (before) return go(before, 'back', back.own && back.seek && S.answers[before.id] ? 1 : 0); return leaveQuestions(); };
   for (const [id, fn] of [['prev', leave], ['home', other ? () => switchTo(other.id) : leaveQuestions]]) document.getElementById(id)?.addEventListener('click', act(fn));
   document.getElementById('every')?.addEventListener('click', () => { main.querySelectorAll('#accept input').forEach((el) => { el.checked = true; }); $('[name=i][value="0"]').checked = true; send(); });
   on('#fill', async () => {
@@ -277,7 +300,7 @@ function question(move = 'on') {
       const a = !answers[x.id] && asks(x, answers, S.gender);
       if (a) answers[x.id] = x.fact ? [a.own ? any(2) : -1, a.seek ? any(2) : 0, a.seek ? (any(4) ? 3 : 1) : 0] : [x.multi ? 1 + any(2 ** x.options.length - 1) : any(2), any(2)];
     }
-    S = await api('answers', { answers }); start();
+    S = await api('answers', { answers }); unsent = {}; start();
   });
 }
 // One category as a list: each question with my answer under it. A tap opens that one question and comes back here.
