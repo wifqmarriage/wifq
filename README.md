@@ -97,7 +97,9 @@ with a stand-in for Turso (`test/turso.mjs`).
    - `MASTER_KEY`: what `openssl rand -hex 32` prints. **Keep a copy somewhere safe. Never use the one from another copy of Wifq.**
    - `PREVIEW_PASSWORD`: a long random password, 12+ characters. Everyone in the test needs it.
    - `CRON_SECRET`: another long random text, 16+ characters. Without it the daily clean-up does not run.
-4. Run `npx vercel --prod`. Open the address, type any user name and the password.
+4. Run `npx vercel --prod`. Open the address and type the password.
+5. To let someone in without typing it, `node tools/share-link.mjs | pbcopy` copies a link that opens the site and is remembered on
+   that phone for 30 days (`lib/gate.mjs`). Whoever has the link gets in. Changing `PREVIEW_PASSWORD` ends every link.
 
 `.vercelignore` lets only the site's own files go up, never `data/`, `secrets/` or `.env`. The server runs in Mumbai (`regions` in `vercel.json`);
 if the database is somewhere else, change this to match, or every page is slow. The download page has no app files there.

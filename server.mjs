@@ -9,6 +9,7 @@ import { QUESTIONS } from './lib/questions.mjs';
 import { whatsappSender } from './lib/whatsapp.mjs';
 import { pusher } from './lib/push.mjs';
 import { download } from './lib/downloads.mjs';
+import { gate } from './lib/gate.mjs';
 
 const here = new URL('.', import.meta.url), at = (p) => new URL(p, here);
 if (existsSync(at('.env'))) process.loadEnvFile(at('.env'));
@@ -33,7 +34,7 @@ const app = createApp({
 const tidy = () => app.tidy().catch((e) => console.error(e.message));
 if (!vercel) { await app.tidy(); setInterval(tidy, 3_600_000).unref(); } // on Vercel, once a day through /api/tidy
 
-const FILES = { '/': ['index.html', 'text/html'], '/icon.svg': ['icon.svg', 'image/svg+xml'], '/app.js': ['app.js', 'text/javascript'], '/logic.js': ['../lib/logic.mjs', 'text/javascript'], '/style.css': ['style.css', 'text/css'],
+const FILES = { '/': ['index.html', 'text/html'], '/icon.svg': ['icon.svg', 'image/svg+xml'], '/open': ['open.html', 'text/html'], '/open.js': ['open.js', 'text/javascript'], '/app.js': ['app.js', 'text/javascript'], '/logic.js': ['../lib/logic.mjs', 'text/javascript'], '/style.css': ['style.css', 'text/css'],
   '/theme.js': ['theme.js', 'text/javascript'], '/ml.js': ['ml.js', 'text/javascript'], '/sw.js': ['sw.js', 'text/javascript'], '/privacy': ['privacy.html', 'text/html'], '/manifest.webmanifest': ['manifest.webmanifest', 'application/manifest+json'],
   ...Object.fromEntries([180, 192, 512].map((n) => [`/icon-${n}.png`, [`icon-${n}.png`, 'image/png']])) };
 const HEADERS = {
@@ -53,19 +54,9 @@ const ACTIONS = {
   profile: app.saveProfile, 'profile/switch': app.switchProfile, block: app.block, unblock: app.unblock, answers: app.saveAnswers, 'code/change': app.changeCode, ask: app.ask, decide: app.decide,
   details: app.saveDetails, settings: app.saveSettings, 'device/add': app.addDevice, 'device/remove': app.removeDevice, 'logout/others': app.logoutOthers,
 };
-const digest = (s) => createHash('sha256').update(s).digest(), tries = new Map();
-// The preview password, asked by the browser itself. The user name can be anything.
-function allowed(req, ip) {
-  if (!live || whatsapp) return true;
-  const [n, until] = tries.get(ip) ?? [0, 0];
-  if (n >= 20 && until > Date.now()) return false;
-  const given = /^Basic (.+)$/.exec(req.headers.authorization ?? '')?.[1];
-  if (!given) return false;
-  if (timingSafeEqual(digest(Buffer.from(given, 'base64').toString().replace(/^[^:]*:/, '')), digest(preview))) return true;
-  if (tries.size > 10_000) tries.clear();
-  tries.set(ip, [until > Date.now() ? n + 1 : 1, Date.now() + 3_600_000]);
-  return false;
-}
+const digest = (s) => createHash('sha256').update(s).digest();
+const door = live && !whatsapp ? gate(preview) : null; // the lock of a private preview, see lib/gate.mjs
+const DOOR = ['/open', '/open.js', '/style.css', '/theme.js', '/icon.svg', '/vajram.woff2']; // what its own page needs
 
 export default async function handler(req, res) {
   const send = (status, data, extra) => { res.writeHead(status, { ...HEADERS, 'content-type': 'application/json', ...extra }); res.end(JSON.stringify(data)); };
@@ -80,7 +71,17 @@ export default async function handler(req, res) {
       if (!(secret?.length >= 16) || !timingSafeEqual(digest(req.headers.authorization ?? ''), digest(`Bearer ${secret}`))) return send(404, { error: 'Not found.' });
       await app.tidy(); return send(200, { ok: true });
     }
-    if (!allowed(req, ip)) return send(401, { error: 'This preview needs its password.' }, { 'www-authenticate': 'Basic realm="Wifq preview", charset="UTF-8"' });
+    const sameSite = () => { if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) throw new Refused('Bad request.', 403); };
+    if (!door && path === '/open') { res.writeHead(302, { ...HEADERS, location: '/' }); return res.end(); }
+    if (door && req.method === 'POST' && path === '/api/open') {
+      sameSite(); const key = door.open(await body(req), ip);
+      return key ? send(200, { ok: true }, { 'set-cookie': key }) : send(401, { error: 'Not opened.' });
+    }
+    // Someone without the link or password sees only the door.
+    if (door && !(req.method === 'GET' && DOOR.includes(path)) && !door.allowed(req.headers, ip)) {
+      if (req.method !== 'GET' || !['/', '/privacy', '/download'].includes(path)) return send(401, { error: 'This preview is private.' });
+      res.writeHead(401, { ...HEADERS, 'content-type': 'text/html; charset=utf-8' }); return res.end(readFileSync(at('public/open.html')));
+    }
     if (req.method === 'GET' && Object.hasOwn(FILES, path)) {
       const [file, type] = FILES[path];
       let data = readFileSync(at(`public/${file}`));
@@ -97,7 +98,7 @@ export default async function handler(req, res) {
     if (req.method === 'GET' && path === '/api/news') return send(200, await app.news(token));
     if (req.method === 'GET' && path === '/api/questions') return send(200, { questions: QUESTIONS, relations: RELATIONS, reports: REPORTS });
     if (req.method !== 'POST' || !path.startsWith('/api/')) return send(404, { error: 'Not found.' });
-    if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) throw new Refused('Bad request.', 403);
+    sameSite();
     const input = await body(req), name = path.slice(5);
     if (name === 'otp') return send(200, await app.requestOtp(input, ip));
     if (name === 'verify') { const t = await app.verifyOtp(input, ip); return send(200, await state(t), { 'set-cookie': cookie(t, 604800) }); }
