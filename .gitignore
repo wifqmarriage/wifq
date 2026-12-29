@@ -8,3 +8,5 @@ apps/mac/build/
 
 # Finished videos and working pictures: large, and promo/film draws them again
 promo/out/
+.vercel
+.env*

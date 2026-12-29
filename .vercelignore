@@ -1,0 +1,9 @@
+# Only what the site needs goes up. Never data/, secrets/ or .env.
+/*
+!/api
+!/lib
+!/public
+!/vercel
+!/server.mjs
+!/package.json
+!/vercel.json

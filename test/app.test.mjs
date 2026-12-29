@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createApp } from '../lib/app.mjs';
+import { testApp } from './turso.mjs';
 import { QUESTIONS } from '../lib/questions.mjs';
 import { asks, worded } from '../lib/logic.mjs';
 import { match, compare, suits, isComplete, cleanAnswers } from '../lib/score.mjs';
@@ -13,12 +13,12 @@ const HOUR = 3_600_000;
 const all = (opt, imp = 1) => Object.fromEntries(QUESTIONS.map((q) => [q.id, [q.multi ? 1 << opt : Math.min(opt, q.options.length - 1), imp, ...(q.fact ? [2 ** q.options.length - 1] : [])]]));
 function setup(dbPath = ':memory:') {
   let t = 1_800_000_000_000, last;
-  const app = createApp({ dbPath, master: randomBytes(32), now: () => t, sendOtp: async (_p, c) => { last = c; } });
+  const app = testApp({ dbPath, master: randomBytes(32), now: () => t, sendOtp: async (_p, c) => { last = c; } });
   const join = async (phone, gender, name, answers = all(0)) => {
     await app.requestOtp({ phone }, phone);
-    const token = app.verifyOtp({ phone, code: last }, phone);
-    app.saveProfile(token, { gender, name, place: 'Kozhikode', relation: 'Wali', adult: true });
-    app.saveAnswers(token, { answers });
+    const token = await app.verifyOtp({ phone, code: last }, phone);
+    await app.saveProfile(token, { gender, name, place: 'Kozhikode', relation: 'Wali', adult: true });
+    await app.saveAnswers(token, { answers });
     return token;
   };
   return { app, join, tick: (ms) => { t += ms; }, otp: () => last };
@@ -27,14 +27,14 @@ function setup(dbPath = ':memory:') {
 test('approval gives both the same percentage and nothing personal', async () => {
   const { app, join } = setup();
   const boy = await join('9000000001', 'boy', 'Boyname'), girl = await join('9000000002', 'girl', 'Girlname', all(1));
-  app.ask(boy, { code: app.state(girl).code, note: 'From the meeting' }, 'x');
-  assert.equal(app.state(boy).pairs[0].score, null);
-  const seen = app.state(girl);
+  await app.ask(boy, { code: (await app.state(girl)).code, note: 'From the meeting' }, 'x');
+  assert.equal((await app.state(boy)).pairs[0].score, null);
+  const seen = await app.state(girl);
   assert.equal(seen.pairs[0].label, 'From the meeting');
   assert.equal(seen.pairs[0].score, null); assert.equal(seen.pairs[0].detail, null); // nothing before approval
-  assert.throws(() => app.decide(boy, { id: seen.pairs[0].id, approve: true }), /no longer waiting/);
-  app.decide(girl, { id: seen.pairs[0].id, approve: true });
-  const a = app.state(boy), b = app.state(girl);
+  await assert.rejects(async () => app.decide(boy, { id: seen.pairs[0].id, approve: true }), /no longer waiting/);
+  await app.decide(girl, { id: seen.pairs[0].id, approve: true });
+  const a = await app.state(boy), b = await app.state(girl);
   assert.ok(a.pairs[0].score >= 5 && a.pairs[0].score === b.pairs[0].score);
   assert.doesNotMatch(JSON.stringify(a), /Girlname|9000000002|Wali|girl/);
   assert.doesNotMatch(JSON.stringify(b), /Boyname|9000000001/);
@@ -46,36 +46,36 @@ test('approval gives both the same percentage and nothing personal', async () =>
 test('one result per pair, even after answers and codes change', async () => {
   const { app, join } = setup();
   const boy = await join('9000000001', 'boy', 'A'), girl = await join('9000000002', 'girl', 'B');
-  app.ask(boy, { code: app.state(girl).code }, 'x');
-  app.decide(girl, { id: app.state(girl).pairs[0].id, approve: true });
-  const before = app.state(boy).pairs[0].score;
-  app.saveAnswers(boy, { answers: all(2) }); app.changeCode(girl);
-  assert.equal(app.state(boy).pairs[0].score, before);
-  assert.throws(() => app.ask(boy, { code: app.state(girl).code }, 'x'), /one result/);
-  assert.throws(() => app.ask(girl, { code: app.state(boy).code }, 'x'), /one result/);
+  await app.ask(boy, { code: (await app.state(girl)).code }, 'x');
+  await app.decide(girl, { id: (await app.state(girl)).pairs[0].id, approve: true });
+  const before = (await app.state(boy)).pairs[0].score;
+  await app.saveAnswers(boy, { answers: all(2) }); await app.changeCode(girl);
+  assert.equal((await app.state(boy)).pairs[0].score, before);
+  await assert.rejects(async () => app.ask(boy, { code: (await app.state(girl)).code }, 'x'), /one result/);
+  await assert.rejects(async () => app.ask(girl, { code: (await app.state(boy)).code }, 'x'), /one result/);
 });
 
 test('codes change by hand and every 24 hours, and old ones stop', async () => {
   const { app, join, tick } = setup();
   const boy = await join('9000000001', 'boy', 'A'), girl = await join('9000000002', 'girl', 'B');
-  const first = app.state(girl).code;
+  const first = (await app.state(girl)).code;
   assert.match(first, /^[A-HJ-NP-Z2-9]{6}$/);
-  app.changeCode(girl);
-  const second = app.state(girl).code;
+  await app.changeCode(girl);
+  const second = (await app.state(girl)).code;
   assert.notEqual(first, second);
-  assert.throws(() => app.ask(boy, { code: first }, 'x'), /does not work/);
-  tick(23 * HOUR); assert.equal(app.state(girl).code, second);
+  await assert.rejects(async () => app.ask(boy, { code: first }, 'x'), /does not work/);
+  tick(23 * HOUR); assert.equal((await app.state(girl)).code, second);
   tick(HOUR);
-  assert.throws(() => app.ask(boy, { code: second }, 'x'), /does not work/); // dead even before she opens the page
-  assert.notEqual(app.state(girl).code, second);
+  await assert.rejects(async () => app.ask(boy, { code: second }, 'x'), /does not work/); // dead even before she opens the page
+  assert.notEqual((await app.state(girl)).code, second);
 });
 
 test('guessing is stopped after 5 wrong codes', async () => {
   const { app, join, tick } = setup();
   const boy = await join('9000000001', 'boy', 'A'), girl = await join('9000000002', 'girl', 'B');
-  for (let i = 0; i < 5; i++) assert.throws(() => app.ask(boy, { code: 'nope' }, 'x'), /does not work/);
-  assert.throws(() => app.ask(boy, { code: app.state(girl).code }, 'x'), /Too many wrong/);
-  tick(HOUR + 1); app.ask(boy, { code: app.state(girl).code }, 'x');
+  for (let i = 0; i < 5; i++) await assert.rejects(async () => app.ask(boy, { code: 'nope' }, 'x'), /does not work/);
+  await assert.rejects(async () => app.ask(boy, { code: (await app.state(girl)).code }, 'x'), /Too many wrong/);
+  tick(HOUR + 1); await app.ask(boy, { code: (await app.state(girl)).code }, 'x');
 });
 
 test('sign-in code: single use, 5 tries, 5 minutes', async () => {
@@ -83,12 +83,12 @@ test('sign-in code: single use, 5 tries, 5 minutes', async () => {
   await app.requestOtp({ phone }, 'x');
   await assert.rejects(app.requestOtp({ phone }, 'x'), /wait one minute/);
   const good = otp(), bad = good === '000000' ? '111111' : '000000';
-  for (let i = 0; i < 5; i++) assert.throws(() => app.verifyOtp({ phone, code: bad }, 'x'), /not right/);
-  assert.throws(() => app.verifyOtp({ phone, code: good }, 'x'), /expired/);
+  for (let i = 0; i < 5; i++) await assert.rejects(async () => app.verifyOtp({ phone, code: bad }, 'x'), /not right/);
+  await assert.rejects(async () => app.verifyOtp({ phone, code: good }, 'x'), /expired/);
   tick(61_000); await app.requestOtp({ phone }, 'x'); tick(5 * 60_000);
-  assert.throws(() => app.verifyOtp({ phone, code: otp() }, 'x'), /expired/);
-  await app.requestOtp({ phone }, 'x'); app.verifyOtp({ phone, code: otp() }, 'x');
-  assert.throws(() => app.verifyOtp({ phone, code: otp() }, 'x'), /expired/);
+  await assert.rejects(async () => app.verifyOtp({ phone, code: otp() }, 'x'), /expired/);
+  await app.requestOtp({ phone }, 'x'); await app.verifyOtp({ phone, code: otp() }, 'x');
+  await assert.rejects(async () => app.verifyOtp({ phone, code: otp() }, 'x'), /expired/);
 });
 
 test('scoring: both directions, must-match, blunt ends', () => {
@@ -270,13 +270,13 @@ test('the database file holds no readable personal details; delete removes both 
   const dir = mkdtempSync(join(tmpdir(), 'wifq-')), file = join(dir, 'x.db');
   try {
     const s = setup(file), boy = await s.join('9000000001', 'boy', 'Boyname'), girl = await s.join('9000000002', 'girl', 'Girlname');
-    s.app.ask(boy, { code: s.app.state(girl).code, note: 'Secretnote' }, 'x');
-    s.app.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    await s.app.ask(boy, { code: (await s.app.state(girl)).code, note: 'Secretnote' }, 'x');
+    s.app.db.raw.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     const raw = readFileSync(file, 'latin1');
     for (const w of ['Boyname', 'Girlname', 'Kozhikode', '9000000001', '9000000002', 'Secretnote', 'missed', 'prayer', 'Wali']) assert.ok(!raw.includes(w), w);
-    s.app.remove(boy);
-    assert.equal(s.app.state(girl).pairs.length, 0);
-    assert.equal(s.app.state(boy).signedIn, false);
-    s.app.db.close();
+    await s.app.remove(boy);
+    assert.equal((await s.app.state(girl)).pairs.length, 0);
+    assert.equal((await s.app.state(boy)).signedIn, false);
+    s.app.close();
   } finally { rmSync(dir, { recursive: true }); }
 });

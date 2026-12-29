@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { createApp, Refused, RELATIONS, REPORTS } from './lib/app.mjs';
+import { openDb } from './lib/db.mjs';
 import { masterKey } from './lib/master.mjs';
 import { QUESTIONS } from './lib/questions.mjs';
 import { whatsappSender } from './lib/whatsapp.mjs';
@@ -11,23 +12,26 @@ import { download } from './lib/downloads.mjs';
 
 const here = new URL('.', import.meta.url), at = (p) => new URL(p, here);
 if (existsSync(at('.env'))) process.loadEnvFile(at('.env'));
-const live = process.env.NODE_ENV === 'production', whatsapp = whatsappSender(process.env);
+// On Vercel (api/index.mjs) nothing on the disk is kept, so the database is a Turso one.
+const vercel = !!process.env.VERCEL, live = vercel || process.env.NODE_ENV === 'production', whatsapp = whatsappSender(process.env);
 const { MASTER_KEY, CONTACT, PREVIEW_PASSWORD: preview } = process.env, contact = /^[^\s@<>&"]+@[^\s@<>&"]+\.[^\s@<>&"]+$/.test(CONTACT ?? '') ? CONTACT : null;
+if (vercel && !(process.env.TURSO_DATABASE_URL && process.env.TURSO_AUTH_TOKEN)) throw new Error('Vercel needs TURSO_DATABASE_URL and TURSO_AUTH_TOKEN. See README.md');
 if (live && !MASTER_KEY) throw new Error('Online mode needs MASTER_KEY. See README.md');
 // Without WhatsApp the sign-in code is shown on the page, so anyone could use any number.
 // Online, that is allowed only as a preview behind a password.
 if (live && !whatsapp && !(preview?.length >= 12)) throw new Error('Online mode needs the WHATSAPP_* settings, or PREVIEW_PASSWORD (12+ characters) for a private preview. See README.md');
 if (live && whatsapp && !contact) throw new Error('Online mode needs CONTACT, an email address people can write to. See README.md');
 
-mkdirSync(at('data'), { recursive: true, mode: 0o700 });
+if (!vercel) mkdirSync(at('data'), { recursive: true, mode: 0o700 });
 const master = masterKey(here);
 const app = createApp({
-  dbPath: process.env.DB_PATH ?? at('data/wifq.db').pathname, master,
+  db: openDb(process.env, process.env.DB_PATH ?? at('data/wifq.db').pathname), master, wait: vercel, // Vercel may stop right after answering
   push: contact || !live ? pusher(master, contact ?? 'test@example.com') : null,
   // Test mode: nothing is sent, the code is shown on the page instead.
   sendOtp: whatsapp ?? (async (_to, code) => ({ testCode: code })),
 });
-app.tidy(); setInterval(app.tidy, 3_600_000).unref();
+const tidy = () => app.tidy().catch((e) => console.error(e.message));
+if (!vercel) { await app.tidy(); setInterval(tidy, 3_600_000).unref(); } // on Vercel, once a day through /api/tidy
 
 const FILES = { '/': ['index.html', 'text/html'], '/icon.svg': ['icon.svg', 'image/svg+xml'], '/app.js': ['app.js', 'text/javascript'], '/logic.js': ['../lib/logic.mjs', 'text/javascript'], '/style.css': ['style.css', 'text/css'],
   '/theme.js': ['theme.js', 'text/javascript'], '/ml.js': ['ml.js', 'text/javascript'], '/sw.js': ['sw.js', 'text/javascript'], '/privacy': ['privacy.html', 'text/html'], '/manifest.webmanifest': ['manifest.webmanifest', 'application/manifest+json'],
@@ -63,14 +67,19 @@ function allowed(req, ip) {
   return false;
 }
 
-const server = createServer(async (req, res) => {
+export default async function handler(req, res) {
   const send = (status, data, extra) => { res.writeHead(status, { ...HEADERS, 'content-type': 'application/json', ...extra }); res.end(JSON.stringify(data)); };
   try {
     const path = new URL(req.url, 'http://x').pathname;
     // Behind a proxy, name the header it sets with the visitor's address (IP_HEADER), or use
     // TRUST_PROXY=1 if it adds that address last in x-forwarded-for.
-    const ip = (process.env.IP_HEADER && req.headers[process.env.IP_HEADER.toLowerCase()]) || (process.env.TRUST_PROXY === '1' && req.headers['x-forwarded-for']?.split(',').at(-1).trim()) || req.socket.remoteAddress;
-    if (path === '/health') { app.db.prepare('SELECT 1').get(); return send(200, { ok: true }); }
+    const ip = (vercel && req.headers['x-real-ip']) || (process.env.IP_HEADER && req.headers[process.env.IP_HEADER.toLowerCase()]) || (process.env.TRUST_PROXY === '1' && req.headers['x-forwarded-for']?.split(',').at(-1).trim()) || req.socket.remoteAddress;
+    if (path === '/health') { await app.health(); return send(200, { ok: true }); }
+    if (path === '/api/tidy') { // Vercel's daily timer, which knows CRON_SECRET
+      const { CRON_SECRET: secret } = process.env;
+      if (!(secret?.length >= 16) || !timingSafeEqual(digest(req.headers.authorization ?? ''), digest(`Bearer ${secret}`))) return send(404, { error: 'Not found.' });
+      await app.tidy(); return send(200, { ok: true });
+    }
     if (!allowed(req, ip)) return send(401, { error: 'This preview needs its password.' }, { 'www-authenticate': 'Basic realm="Wifq preview", charset="UTF-8"' });
     if (req.method === 'GET' && Object.hasOwn(FILES, path)) {
       const [file, type] = FILES[path];
@@ -83,28 +92,31 @@ const server = createServer(async (req, res) => {
     const got = req.method === 'GET' && download(path); // the download page and the app files
     if (got) { res.writeHead(200, { ...HEADERS, 'content-type': got.type, ...(got.name && { 'content-disposition': `attachment; filename="${got.name}"` }), ...(/^(image|font)/.test(got.type) && { 'cache-control': 'public, max-age=86400' }) }); return res.end(got.data); }
     const token = /(?:^|;\s*)wifq=([\w-]+)/.exec(req.headers.cookie ?? '')?.[1];
-    const state = (t = token) => ({ test: !whatsapp, ...app.state(t) });
-    if (req.method === 'GET' && path === '/api/state') return send(200, state());
-    if (req.method === 'GET' && path === '/api/news') return send(200, app.news(token));
+    const state = async (t = token) => ({ test: !whatsapp, ...await app.state(t) });
+    if (req.method === 'GET' && path === '/api/state') return send(200, await state());
+    if (req.method === 'GET' && path === '/api/news') return send(200, await app.news(token));
     if (req.method === 'GET' && path === '/api/questions') return send(200, { questions: QUESTIONS, relations: RELATIONS, reports: REPORTS });
     if (req.method !== 'POST' || !path.startsWith('/api/')) return send(404, { error: 'Not found.' });
     if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) throw new Refused('Bad request.', 403);
     const input = await body(req), name = path.slice(5);
     if (name === 'otp') return send(200, await app.requestOtp(input, ip));
-    if (name === 'verify') { const t = app.verifyOtp(input, ip); return send(200, state(t), { 'set-cookie': cookie(t, 604800) }); }
-    if (name === 'device/check') return send(200, app.checkDevice(token, input));
+    if (name === 'verify') { const t = await app.verifyOtp(input, ip); return send(200, await state(t), { 'set-cookie': cookie(t, 604800) }); }
+    if (name === 'device/check') return send(200, await app.checkDevice(token, input));
     if (name === 'logout' || name === 'delete') {
-      if (name === 'delete' ? app.remove(token) : app.logout(token)) return send(200, state()); // another child is still here
+      if (name === 'delete' ? await app.remove(token) : await app.logout(token)) return send(200, await state()); // another child is still here
       return send(200, { test: !whatsapp, signedIn: false }, { 'set-cookie': cookie('', 0) });
     }
     if (!Object.hasOwn(ACTIONS, name)) return send(404, { error: 'Not found.' });
-    ACTIONS[name](token, input, ip);
-    send(200, state());
+    await ACTIONS[name](token, input, ip);
+    send(200, await state());
   } catch (e) {
     if (!(e instanceof Refused)) console.error(e.message); // never log what people typed
     send(e.status ?? 500, { error: e instanceof Refused ? e.message : 'Something went wrong. Please try again.' });
   }
-});
-server.listen(process.env.PORT ?? 4600, live ? '0.0.0.0' : '127.0.0.1', () => console.log(`Wifq: http://localhost:${process.env.PORT ?? 4600} (${whatsapp ? 'WhatsApp' : live ? 'private preview, no messages are sent' : 'test mode, no messages are sent'})`));
-// Finish writing before the host stops or replaces the app.
-for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => { server.close(() => { app.db.close(); process.exit(0); }); server.closeAllConnections(); });
+}
+if (!vercel) {
+  const server = createServer(handler);
+  server.listen(process.env.PORT ?? 4600, live ? '0.0.0.0' : '127.0.0.1', () => console.log(`Wifq: http://localhost:${process.env.PORT ?? 4600} (${whatsapp ? 'WhatsApp' : live ? 'private preview, no messages are sent' : 'test mode, no messages are sent'})`));
+  // Finish writing before the host stops or replaces the app.
+  for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => { server.close(() => { app.close(); process.exit(0); }); server.closeAllConnections(); });
+}

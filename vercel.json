@@ -1,0 +1,10 @@
+{
+  "framework": null,
+  "installCommand": "",
+  "buildCommand": "",
+  "outputDirectory": "vercel",
+  "regions": ["bom1"],
+  "functions": { "api/index.mjs": { "includeFiles": "{public,lib}/**", "maxDuration": 30 } },
+  "rewrites": [{ "source": "/(.*)", "destination": "/api/index" }],
+  "crons": [{ "path": "/api/tidy", "schedule": "0 20 * * *" }]
+}

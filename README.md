@@ -69,7 +69,7 @@ Android and iPhone apps are in `apps/`; see `apps/README.md`. They show this web
 ## Going online
 
 `render.yaml` sets up one small paid Render server in Singapore with a permanent disk. Any other host works if it has Node 24+,
-HTTPS and a permanent disk. Vercel does not. Run one server only: request limits are kept in memory.
+HTTPS and a permanent disk. For a free test without a disk, see "A free test on Vercel" below.
 
 | Setting | What it is |
 | --- | --- |
@@ -83,3 +83,22 @@ HTTPS and a permanent disk. Vercel does not. Run one server only: request limits
 
 Before real families use it: use a fresh database (not the preview's), send a real WhatsApp code, have `/privacy` checked by a lawyer, get an outside
 security review, and test restoring a backup.
+
+## A free test on Vercel
+
+For a test with made-up people. Vercel's free plan is for personal, non-commercial use only, so it is not for the real launch.
+Vercel keeps no files, so the data goes to a free Turso database. `lib/db.mjs` has both kinds of storage; `npm test` runs every test on both,
+with a stand-in for Turso (`test/turso.mjs`).
+
+1. Make a free account at vercel.com. In this folder run `npx vercel` once and answer its questions: it creates the project. The page says "not set up yet".
+2. In Vercel open the project, then Storage, and add **Turso Cloud** (free plan, Mumbai if offered) to it. This fills in `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`.
+3. Run `node tools/vercel-secrets.mjs`. It makes these three, saves them in Vercel, and keeps your copy in `secrets/vercel-test.txt`
+   (or add them by hand in Settings, Environment Variables, for Production):
+   - `MASTER_KEY`: what `openssl rand -hex 32` prints. **Keep a copy somewhere safe. Never use the one from another copy of Wifq.**
+   - `PREVIEW_PASSWORD`: a long random password, 12+ characters. Everyone in the test needs it.
+   - `CRON_SECRET`: another long random text, 16+ characters. Without it the daily clean-up does not run.
+4. Run `npx vercel --prod`. Open the address, type any user name and the password.
+
+`.vercelignore` lets only the site's own files go up, never `data/`, `secrets/` or `.env`. The server runs in Mumbai (`regions` in `vercel.json`);
+if the database is somewhere else, change this to match, or every page is slow. The download page has no app files there.
+To read reports, run `tools/reports.mjs` with the same `TURSO_*` and `MASTER_KEY` settings.
